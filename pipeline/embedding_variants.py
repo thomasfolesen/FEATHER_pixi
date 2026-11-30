@@ -1,12 +1,5 @@
-"""Create mean-based node-level FEATHER embedding variants.
-
-The source CSV contains exactly the r values selected by input/config.txt.
-This script never adds, removes, or selects r values. It only averages across
-amenity categories and/or evaluation points while keeping every r present in
-that source file.
-"""
-
-import re
+"""Create category/evaluation-point mean variants; keep configured r values."""
+import argparse
 import sys
 from pathlib import Path
 
@@ -16,235 +9,93 @@ import pandas as pd
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+from pipeline.pipeline_common import (CONFIG_PATH, FULL_EMBEDDING_VARIANT, EMBEDDING_VARIANTS,
+    FEATHER_ALGORITHMS, algorithm_names, configured_places, embedding_variant_path,
+    load_config, variant_columns, distance_summary_path, read_retained_ids)
 
-from pipeline.pipeline_common import (
-    FULL_EMBEDDING_VARIANT,
-    embedding_variant_path,
-    load_config,
-)
-
-CONFIG_PATH = PROJECT_ROOT / "input" / "config.txt"
-CHUNK_SIZE = 2_000
-
-CATEGORY_MEAN_EVAL_ALL = "r_categoryMean_evalAll"
-CATEGORY_ALL_EVAL_MEAN = "r_categoryAll_evalMean"
-CATEGORY_MEAN_EVAL_MEAN = "r_categoryMean_evalMean"
-
-COLUMN_RE = re.compile(
-    r"^r(?P<order>\d+)_(?P<category>.+)_eval(?P<eval>\d+)_(?P<component>real|imaginary)$"
-)
-
-print("Starting pipeline/embedding_variants.py")
+CHUNK_SIZE = 2000
+CATEGORY_MEAN_EVAL_ALL, CATEGORY_ALL_EVAL_MEAN, CATEGORY_MEAN_EVAL_MEAN = EMBEDDING_VARIANTS[1:]
 
 
-def configured_orders(config):
-    """Return the configured orders as a sorted unique list of ints."""
-    raw = config["orders"]
-    values = []
-    for item in raw:
-        if isinstance(item, (list, tuple)):
-            values.extend(item)
-        else:
-            values.append(item)
-    orders = sorted({int(value) for value in values})
-    if not orders or min(orders) <= 0:
-        raise ValueError("orders must contain positive integers.")
-    return orders
+def groups_for(config, variant):
+    cats = sorted(config["resolved_categories"])
+    points = range(1, config["eval_points"] + 1)
+    groups = []
+    for r in config["orders"]:
+        for component in ("real", "imaginary"):
+            def col(category, point):
+                return f"r{r}_{category}_eval{point}_{component}"
+            if variant == CATEGORY_MEAN_EVAL_ALL:
+                groups.extend((f"r{r}_categoryMean_eval{p}_{component}", [col(c, p) for c in cats]) for p in points)
+            elif variant == CATEGORY_ALL_EVAL_MEAN:
+                groups.extend((f"r{r}_{c}_evalMean_{component}", [col(c, p) for p in points]) for c in cats)
+            elif variant == CATEGORY_MEAN_EVAL_MEAN:
+                groups.append((f"r{r}_categoryMean_evalMean_{component}", [col(c, p) for c in cats for p in points]))
+            else:
+                raise ValueError(f"Unknown reduced variant: {variant}")
+    return groups
 
 
-def parse_source_columns(columns):
-    """Parse full embedding columns and return metadata keyed by column name."""
-    parsed = {}
-    for column in columns:
-        match = COLUMN_RE.fullmatch(column)
-        if match is None:
-            raise ValueError(f"Unexpected FEATHER embedding column: {column}")
-        parsed[column] = {
-            "order": int(match.group("order")),
-            "category": match.group("category"),
-            "eval": int(match.group("eval")),
-            "component": match.group("component"),
-        }
-    return parsed
-
-
-def validate_source_header(source_path, config):
-    if not source_path.is_file():
-        raise FileNotFoundError(
-            f"Missing full embedding CSV: {source_path}\n"
-            "Run pipeline/FEATHER_embeddings.py first."
-        )
-
-    header = pd.read_csv(source_path, nrows=0)
-    if len(header.columns) < 2:
-        raise ValueError(f"Embedding CSV has no feature columns: {source_path}")
-
-    node_id_column = header.columns[0]
-    feature_columns = list(header.columns[1:])
-    parsed = parse_source_columns(feature_columns)
-
-    actual_orders = sorted({meta["order"] for meta in parsed.values()})
-    expected_orders = configured_orders(config)
-    if actual_orders != expected_orders:
-        raise ValueError(
-            f"{source_path} contains r values {actual_orders}, but config.txt "
-            f"requests {expected_orders}. Delete the embedding output and rerun "
-            "pipeline/FEATHER_embeddings.py."
-        )
-
-    expected_categories = set(config["resolved_categories"])
-    actual_categories = {meta["category"] for meta in parsed.values()}
-    if actual_categories != expected_categories:
-        raise ValueError(
-            f"{source_path} categories do not match input/config.txt."
-        )
-
-    expected_eval_points = set(range(1, int(config["eval_points"]) + 1))
-    actual_eval_points = {meta["eval"] for meta in parsed.values()}
-    if actual_eval_points != expected_eval_points:
-        raise ValueError(
-            f"{source_path} evaluation points do not match input/config.txt."
-        )
-
-    return node_id_column, feature_columns, parsed
-
-
-def build_groups(feature_columns, parsed):
-    """Build aggregation groups directly from the columns that actually exist."""
-    orders = sorted({meta["order"] for meta in parsed.values()})
-    categories = sorted({meta["category"] for meta in parsed.values()})
-    eval_points = sorted({meta["eval"] for meta in parsed.values()})
-    components = ("real", "imaginary")
-
-    by_key = {
-        (meta["order"], meta["category"], meta["eval"], meta["component"]): column
-        for column, meta in parsed.items()
-    }
-
-    category_mean_eval_all = []
-    category_all_eval_mean = []
-    category_mean_eval_mean = []
-
-    for order in orders:
-        for component in components:
-            for point in eval_points:
-                source_columns = [
-                    by_key[(order, category, point, component)]
-                    for category in categories
-                ]
-                category_mean_eval_all.append((
-                    f"r{order}_categoryMean_eval{point}_{component}",
-                    source_columns,
-                ))
-
-            for category in categories:
-                source_columns = [
-                    by_key[(order, category, point, component)]
-                    for point in eval_points
-                ]
-                category_all_eval_mean.append((
-                    f"r{order}_{category}_evalMean_{component}",
-                    source_columns,
-                ))
-
-            source_columns = [
-                by_key[(order, category, point, component)]
-                for category in categories
-                for point in eval_points
-            ]
-            category_mean_eval_mean.append((
-                f"r{order}_categoryMean_evalMean_{component}",
-                source_columns,
-            ))
-
-    return {
-        CATEGORY_MEAN_EVAL_ALL: category_mean_eval_all,
-        CATEGORY_ALL_EVAL_MEAN: category_all_eval_mean,
-        CATEGORY_MEAN_EVAL_MEAN: category_mean_eval_mean,
-    }
-
-
-def aggregate_chunk(chunk, node_id_column, groups):
-    node_ids = chunk[node_id_column]
-    numeric = chunk.drop(columns=[node_id_column]).apply(pd.to_numeric, errors="raise")
-    values = numeric.to_numpy(dtype=float, copy=False)
-    if not np.isfinite(values).all():
-        raise ValueError("The full embedding CSV contains non-finite values.")
-
-    outputs = {}
-    for variant, definitions in groups.items():
-        data = {node_id_column: node_ids.to_numpy(copy=False)}
-        for output_column, source_columns in definitions:
-            data[output_column] = numeric[source_columns].mean(axis=1).to_numpy(copy=False)
-        outputs[variant] = pd.DataFrame(data)
-    return outputs
-
-
-def create_variants_for_city(place, config):
-    source_path = embedding_variant_path(place, FULL_EMBEDDING_VARIANT)
-    node_id_column, feature_columns, parsed = validate_source_header(source_path, config)
-    groups = build_groups(feature_columns, parsed)
-
-    final_paths = {
-        variant: embedding_variant_path(place, variant)
-        for variant in groups
-    }
-    temporary_paths = {
-        variant: path.with_name(f"{path.name}.tmp")
-        for variant, path in final_paths.items()
-    }
-
-    if all(path.is_file() for path in final_paths.values()):
-        print(f"\nSkipping {place}: all embedding variants already exist.", flush=True)
-        return
-
-    for path in final_paths.values():
-        path.parent.mkdir(parents=True, exist_ok=True)
-    for path in temporary_paths.values():
-        path.unlink(missing_ok=True)
-
-    print(f"\nCreating embedding variants for {place}...", flush=True)
-    print(f"Source: {source_path}", flush=True)
-
-    wrote_rows = False
+def header_matches(path, columns):
     try:
-        for chunk_number, chunk in enumerate(
-            pd.read_csv(source_path, dtype={node_id_column: str}, chunksize=CHUNK_SIZE),
-            start=1,
-        ):
-            outputs = aggregate_chunk(chunk, node_id_column, groups)
-            for variant, table in outputs.items():
-                table.to_csv(
-                    temporary_paths[variant],
-                    mode="w" if chunk_number == 1 else "a",
-                    header=chunk_number == 1,
-                    index=False,
-                )
-            wrote_rows = True
-            print(f"Processed chunk {chunk_number} ({len(chunk):,} nodes).", flush=True)
-
-        if not wrote_rows:
-            raise ValueError(f"Source embedding CSV contains no rows: {source_path}")
-
-        for variant, final_path in final_paths.items():
-            temporary_paths[variant].replace(final_path)
-            print(f"Saved {variant}: {final_path}", flush=True)
-    except Exception:
-        for path in temporary_paths.values():
-            path.unlink(missing_ok=True)
-        raise
+        return list(pd.read_csv(path, nrows=0).columns) == ["node_id", *columns]
+    except (OSError, ValueError, pd.errors.ParserError):
+        return False
 
 
-def run_pipeline():
+def create_variants_for_city(place, config, algorithm="feather_new", force=False):
+    source = embedding_variant_path(place, FULL_EMBEDDING_VARIANT, algorithm)
+    if not header_matches(source, variant_columns(config, FULL_EMBEDDING_VARIANT)):
+        raise ValueError(f"Missing or incompatible full embedding: {source}")
+    paths = {v: embedding_variant_path(place, v, algorithm) for v in EMBEDDING_VARIANTS[1:]}
+    source_mtime = source.stat().st_mtime_ns
+    pending = {v: p for v, p in paths.items() if force or not header_matches(p, variant_columns(config, v))
+               or p.stat().st_mtime_ns < source_mtime}
+    if not pending:
+        print(f"[REUSE] {algorithm}: {place} embedding variants", flush=True)
+        return
+    definitions = {v: groups_for(config, v) for v in pending}
+    temps = {v: p.with_name(p.name + ".tmp") for v, p in pending.items()}
+    for p in pending.values():
+        p.parent.mkdir(parents=True, exist_ok=True)
+    expected_ids = set(read_retained_ids(distance_summary_path(place)))
+    seen = set()
+    print(f"[RUN] {algorithm}: {place}, variants {list(pending)}", flush=True)
+    try:
+        for n, chunk in enumerate(pd.read_csv(source, dtype={"node_id": str}, chunksize=CHUNK_SIZE)):
+            ids = chunk["node_id"]
+            if ids.isna().any() or ids.duplicated().any() or seen.intersection(ids):
+                raise ValueError(f"{source}: missing or duplicate node IDs.")
+            seen.update(ids)
+            numeric = chunk.drop(columns="node_id").apply(pd.to_numeric, errors="raise")
+            if not np.isfinite(numeric.to_numpy(dtype=float)).all():
+                raise ValueError(f"{source}: non-finite embeddings.")
+            for variant, groups in definitions.items():
+                data = {"node_id": ids.to_numpy()}
+                for output_col, source_cols in groups:
+                    data[output_col] = numeric[source_cols].mean(axis=1).to_numpy()
+                pd.DataFrame(data).to_csv(temps[variant], mode="w" if n == 0 else "a", header=n == 0, index=False)
+        if not seen or seen != expected_ids:
+            raise ValueError(f"{source}: embedding IDs do not match retained POI nodes.")
+        for v, p in pending.items():
+            temps[v].replace(p)
+    finally:
+        for p in temps.values():
+            p.unlink(missing_ok=True)
+
+
+def run_pipeline(algorithm="feather_new", force=False):
     config = load_config(CONFIG_PATH)
-    if not config["places"] or not config["resolved_categories"]:
-        raise ValueError("Configure at least one place and amenity category.")
-
-    for place in config["places"]:
-        create_variants_for_city(place, config)
-
-    print("\nAll embedding variants are ready.", flush=True)
+    places = configured_places(config)
+    for name in algorithm_names(algorithm):
+        for place in places:
+            create_variants_for_city(place, config, name, force)
+    print("All requested embedding variants are ready.", flush=True)
 
 
 if __name__ == "__main__":
-    run_pipeline()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--algorithm", choices=[*FEATHER_ALGORITHMS, "both"], default="feather_new")
+    parser.add_argument("--force", action="store_true")
+    args = parser.parse_args()
+    run_pipeline(args.algorithm, args.force)

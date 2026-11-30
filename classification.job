@@ -1,0 +1,17 @@
+#!/bin/bash
+#SBATCH --job-name=classification
+#SBATCH --output=classification-%j.out
+#SBATCH --partition=scavenge
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=32G
+#SBATCH --time=09:00:00
+
+set -eo pipefail
+source "${PROJECT_DIR:-$HOME/FEATHER_pixi}/hpc/setup.sh"
+
+python -u supervised_learning/classification.py --all
+python -u supervised_learning/classification_baseline.py --all
+python -u supervised_learning/classification_comparison.py
+echo "Finished successfully: $(date)"
