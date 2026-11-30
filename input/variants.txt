@@ -1,11 +1,18 @@
-
-# Node-level embedding representations to classify after graph pooling.
+# Shared experimental settings; do not change input/config.txt for this upgrade.
+algorithms = feather, feather_new
 embeddings = r_categoryAll_evalAll, r_categoryMean_evalAll, r_categoryAll_evalMean, r_categoryMean_evalMean
-
-# Graph-level pooling of nodes. Population std is used by graph_feature_calculation.py.
 graph_reductions = mean, std, mean_std
-
-# Leave blank to run every embedding x graph_reduction combination.
+# Optional comma-separated complete experiment names; --all ignores this filter.
 only =
 
+# Supervised learning
 folds = 5
+
+# Unsupervised learning
+primary_k = 3
+cluster_counts = 2, 3, 4, 5, 6
+pca_variance = 0.90
+kmeans_n_init = 20
+seed_runs = 20
+subsample_runs = 30
+subsample_fraction = 0.80

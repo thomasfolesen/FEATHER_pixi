@@ -1,0 +1,22 @@
+#!/bin/bash
+#SBATCH --job-name=embeddings
+#SBATCH --output=embeddings-%j.out
+#SBATCH --partition=scavenge
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=32G
+#SBATCH --time=09:00:00
+
+set -eo pipefail
+source "${PROJECT_DIR:-$HOME/FEATHER_pixi}/hpc/setup.sh"
+
+python -u pipeline/preflight.py
+
+# Never recalculate POI distances or FEATHER_new full embeddings in this job.
+python -u pipeline/FEATHER_embeddings.py --algorithm feather --reuse-distances-only
+# Valid legacy variants and graph feature tables are reused; only missing/stale outputs are built.
+python -u pipeline/embedding_variants.py --algorithm both
+python -u pipeline/graph_feature_calculation.py --algorithm both
+python -u pipeline/baseline_feature_calculation.py
+echo "Finished successfully: $(date)"
