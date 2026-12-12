@@ -14,7 +14,7 @@ NEAREST_POIS = 10
 # float IQR fence multiplier -  larger values removes fewer vertices
 outlier_iqr_multiplier = 1.5
 #float. for the sin + cos curves looking at top and bot nodes what is the cutoff for these?
-high_low_percent = 10
+high_low_percent = 1
 #list of places based on OSM taxonomy
 outdoor_activities = [[leisure=park], [leisure=playground], [leisure=bathing_place], [leisure=garden], [leisure=pitch], [leisure=stadium], [leisure=swimming_area], [leisure=track], [tourism=picnic_site]]
 learning = [[amenity=college], [amenity=school], [amenity=library], [amenity=kindergarten], [amenity=university], [amenity=training]]
