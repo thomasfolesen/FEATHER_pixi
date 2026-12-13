@@ -1,0 +1,648 @@
+#!/usr/bin/env python3
+"""Experiment A: contextual urban-neighbourhood matching using saved FEATHER data.
+
+Read-only with respect to the existing pipeline. Python 3.10+; run via pixi.
+"""
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import pickle
+import re
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import networkx as nx
+import numpy as np
+import pandas as pd
+from scipy import sparse
+from scipy.stats import spearmanr, rankdata
+from pyproj import CRS, Transformer
+
+ROOT = Path(__file__).resolve().parent.parent
+VARIANTS = ('r_categoryAll_evalAll', 'r_categoryMean_evalAll',
+            'r_categoryAll_evalMean', 'r_categoryMean_evalMean')
+POOLS = ('mean', 'std', 'mean_std')
+METHODS = ('baseline', 'feather', 'feather_new')
+BASE = 'raw_distances'
+EPS = 1e-10
+
+
+def log(message):
+    print(message, flush=True)
+
+
+def slug(name):
+    return re.sub(r'[^a-zA-Z]+', '_', name).strip('_').lower()
+
+
+def config_load(root):
+    # Use the repository's own parser and category ordering, not a second schema.
+    sys.path.insert(0, str(root))
+    from pipeline.pipeline_common import load_config
+    return load_config(root / 'input' / 'config.txt')
+
+
+def places(config):
+    result = {slug(p): p for p in config['places']}
+    if len(result) != len(config['places']):
+        raise ValueError('Duplicate normalized city names in config.')
+    return result
+
+
+def paths(root, city, config):
+    clip = config['CLIP_BUFFER_M']
+    out = root / 'output'
+    embed = out / 'FEATHER_embeddings'
+    return {
+        'poi': out / 'POI_distances' / city / f'{city}_poi_distances.csv',
+        'graph': root / 'cache' / city / f'city_graph_walking_buffer_{clip}m_simplified_undirected.pkl',
+        'feather': embed / 'feather' / VARIANTS[0] / city / f'{city}_feather_embeddings.csv',
+        'feather_new': embed / VARIANTS[0] / city / f'{city}_feather_embeddings.csv',
+    }
+
+
+def need_files(ps, keys):
+    missing = [str(ps[k]) for k in keys if not ps[k].is_file()]
+    if missing:
+        raise FileNotFoundError('Missing saved input(s); no downloads or recalculation are performed:\n  ' + '\n  '.join(missing))
+
+
+@dataclass
+class City:
+    name: str
+    key: str
+    ids: list
+    graph: nx.Graph
+    coords: np.ndarray
+    lonlat: np.ndarray
+    raw: np.ndarray
+    categories: list
+    clip: float
+    # Unique undirected adjacency, used for hop extraction and maps.
+    su: np.ndarray
+    sv: np.ndarray
+
+
+def local_coords(graph, ids):
+    coords = np.array([(graph.nodes[n]['x'], graph.nodes[n]['y']) for n in ids], dtype=float)
+    if not np.isfinite(coords).all():
+        raise ValueError('Nonfinite coordinates in cached graph.')
+    if not graph.graph.get('crs'):
+        raise ValueError('Cached graph has no CRS.')
+    crs = CRS.from_user_input(graph.graph['crs'])
+    to_ll = Transformer.from_crs(crs, 'EPSG:4326', always_xy=True)
+    lon, lat = to_ll.transform(coords[:, 0], coords[:, 1])
+    lon0, lat0 = float(np.median(lon)), float(np.median(lat))
+    aeqd = CRS.from_proj4(f'+proj=aeqd +lat_0={lat0} +lon_0={lon0} +datum=WGS84 +units=m +no_defs')
+    x, y = Transformer.from_crs(crs, aeqd, always_xy=True).transform(coords[:, 0], coords[:, 1])
+    result = np.column_stack([x, y])
+    if not np.isfinite(result).all():
+        raise ValueError('Projection produced nonfinite coordinates.')
+    return result, np.column_stack([lon,lat])
+
+
+def load_city(root, key, config):
+    ps = paths(root, key, config)
+    need_files(ps, ('poi', 'graph'))
+    cats = list(config['resolved_categories'])
+    clip = float(config['CLIP_BUFFER_M'])
+    cols = [f'{c}_mean_distance_m' for c in cats]
+    table = pd.read_csv(ps['poi'], usecols=['node_id','feather_exclusion','average_distance_m',*cols], dtype={'node_id': str})
+    if table.node_id.isna().any() or table.node_id.duplicated().any():
+        raise ValueError(f'{ps["poi"]}: duplicate or missing node IDs.')
+    excl = table.feather_exclusion.fillna('')
+    if not excl.isin(['','bottom_outlier','top_outlier','no_neighbours']).all():
+        raise ValueError(f'{ps["poi"]}: unexpected feather_exclusion value.')
+    retained = table.loc[excl.eq('')].set_index('node_id').sort_index()
+    if retained.empty:
+        raise ValueError(f'{key}: no retained vertices.')
+    arr = retained[cols].apply(pd.to_numeric, errors='raise').to_numpy(float)
+    if np.isinf(arr).any() or (arr < 0).any():
+        raise ValueError(f'{key}: negative/infinite POI distance.')
+    raw = np.where(np.isnan(arr), clip, np.minimum(arr, clip))
+    scores = pd.to_numeric(retained.average_distance_m, errors='raise').to_numpy(float)
+    if not np.isfinite(scores).all() or not np.allclose(raw.mean(axis=1), scores, rtol=1e-7, atol=1e-6):
+        raise ValueError(f'{key}: average_distance_m inconsistent with clipping in config.')
+    # Only unpickle trusted files created by your own pipeline.
+    with ps['graph'].open('rb') as f:
+        original = pickle.load(f)
+    if not isinstance(original, nx.Graph) or original.is_directed():
+        raise ValueError(f'{key}: expected undirected NetworkX graph cache.')
+    lookup = {str(n): n for n in original.nodes}
+    if len(lookup) != original.number_of_nodes():
+        raise ValueError(f'{key}: graph IDs collide as strings.')
+    ids = retained.index.tolist()
+    absent = set(ids) - lookup.keys()
+    if absent:
+        raise ValueError(f'{key}: {len(absent)} retained IDs absent from graph cache.')
+    all_absent = set(table.node_id) - lookup.keys()
+    if all_absent:
+        raise ValueError(f'{key}: {len(all_absent)} municipality distance IDs absent from graph cache.')
+    native = [lookup[n] for n in ids]
+    coords, lonlat = local_coords(original, native)
+    # Use exactly the retained vertex cohort, as in the embedding pipeline.
+    index = {n: i for i, n in enumerate(native)}
+    g = nx.Graph()
+    g.add_nodes_from(range(len(ids)))
+    g.add_edges_from((index[u], index[v]) for u, v in original.subgraph(native).edges() if u != v)
+    if g.number_of_edges() == 0 or any(d == 0 for _, d in g.degree()):
+        raise ValueError(f'{key}: retained graph has no edges or unexpected isolated vertices.')
+    edges = np.asarray(list(g.edges), dtype=np.int64)
+    city = City(places(config)[key], key, ids, g, coords, lonlat, raw,
+                cats, clip, edges[:, 0], edges[:, 1])
+    log(f'Loaded {key}: {len(ids):,} retained vertices, {g.number_of_edges():,} unique adjacencies.')
+    return city
+
+
+@dataclass
+class Region:
+    id: str
+    city: str
+    center: int | None
+    nodes: np.ndarray
+    role: str
+    metrics: dict | None = None
+    query_label: str = ""
+    target_percentile: float | None = None
+    target_score_m: float | None = None
+
+
+def sample_regions(city, role, count, radius, rng, min_nodes, max_overlap, max_city_fraction,
+                   centers=None, max_attempts=0):
+    # BFS in the same retained, undirected graph used for embedding calculation.
+    # No spatial radius or weighted shortest path is substituted for hops.
+    id_to_index = {n:i for i,n in enumerate(city.ids)}
+    explicit = centers is not None and len(centers) > 0
+    if explicit:
+        unknown = set(centers) - id_to_index.keys()
+        if unknown: raise ValueError(f'{city.key}: centre IDs not retained: {sorted(unknown)}')
+        if len(set(centers)) != len(centers): raise ValueError('Duplicate explicit centre IDs.')
+        order = [id_to_index[n] for n in centers]
+        count = len(order)
+    else:
+        order = rng.permutation(len(city.ids))
+    accepted, sets = [], []
+    rejected = {'too_small':0, 'too_large':0, 'overlap':0}
+    attempts = 0
+    limit = len(order) if explicit or max_attempts == 0 else min(len(order),max_attempts)
+    for centre in order[:limit]:
+        centre = int(centre)
+        attempts += 1
+        reached = set(nx.single_source_shortest_path_length(city.graph,centre,cutoff=radius))
+        size = len(reached)
+        reason = None
+        if size < min_nodes: reason = 'too_small'
+        elif size / len(city.ids) > max_city_fraction: reason = 'too_large'
+        else:
+            for previous in sets:
+                # If sizes are very different, Jaccard cannot exceed the limit.
+                if min(size,len(previous))/max(size,len(previous)) <= max_overlap: continue
+                both = len(reached.intersection(previous))
+                if both/(size+len(previous)-both) > max_overlap:
+                    reason = 'overlap'; break
+        if reason:
+            rejected[reason] += 1
+            if explicit:
+                raise ValueError(f'Explicit centre {city.ids[centre]} rejected: {reason}. Adjust sampling flags if intentional.')
+            continue
+        ident = f'{city.key}__{role}__{city.ids[centre]}'
+        accepted.append(Region(ident,city.key,centre,np.asarray(sorted(reached),dtype=np.int64),role))
+        sets.append(reached)
+        if len(accepted) >= count: break
+    log(f'{city.key} {role}: accepted {len(accepted)}/{count}; attempts={attempts}; rejections={rejected}')
+    if len(accepted)<count:
+        log('WARNING: requested count not reached; actual count is recorded, no sampling limits relaxed.')
+    if not accepted: raise ValueError(f'{city.key}: no eligible {role} regions. Try smaller radius/min-nodes or change overlap/fraction limit.')
+    return accepted, dict(city=city.key,role=role,requested=count,accepted=len(accepted),attempts=attempts,**rejected)
+
+
+def members_matrix(regions, n):
+    # Sparse row-normalised membership matrix, one row per neighbourhood.
+    counts = np.asarray([len(r.nodes) for r in regions], dtype=np.int64)
+    indptr = np.r_[0,np.cumsum(counts)]
+    indices = np.concatenate([r.nodes for r in regions])
+    data = np.repeat(1.0/counts, counts)
+    return sparse.csr_matrix((data,indices,indptr),shape=(len(regions),n))
+
+
+def pools(mean, second):
+    std = np.sqrt(np.maximum(second - mean*mean,0))
+    return {'mean':mean, 'std':std, 'mean_std':np.concatenate([mean,std],axis=1)}
+
+
+def make_variants(values, cats, points):
+    # Selected order only. Original full schema: real/imaginary, category, point.
+    x = values.reshape(len(values),2,len(cats),points)
+    # The repository's reduced variants use alphabetically sorted categories.
+    ordered = x[:,:,np.argsort(cats),:]
+    return {VARIANTS[0]:values,
+            VARIANTS[1]:ordered.mean(axis=2).reshape(len(x),2*points),
+            VARIANTS[2]:ordered.mean(axis=3).reshape(len(x),2*len(cats)),
+            VARIANTS[3]:ordered.mean(axis=(2,3)).reshape(len(x),2)}
+
+
+def feature_names(cats, points, order, variant):
+    # Match the column ordering of the pipeline full and reduced variants.
+    components=('real','imaginary')
+    cs=['categoryMean'] if 'categoryMean' in variant else (sorted(cats) if variant==VARIANTS[2] else cats)
+    ps=['Mean'] if 'evalMean' in variant else list(range(1,points+1))
+    return [f'r{order}_{c}_eval{p}_{part}' for part in components for c in cs for p in ps]
+
+
+def stream_embeddings(path, city, W, config, order, variants, chunk_size):
+    cats = city.categories; points = config['eval_points']
+    expected = feature_names(cats,points,order,VARIANTS[0])
+    header = list(pd.read_csv(path,nrows=0).columns)
+    actual = [c for c in header if c.startswith(f'r{order}_')]
+    if not header or header[0]!='node_id' or set(expected)!=set(actual) or len(actual)!=len(expected):
+        raise ValueError(f'{path}: r={order} columns disagree with category/evaluation config.')
+    sizes = {v:len(feature_names(cats,points,order,v)) for v in variants}
+    sums = {v:np.zeros((W.shape[0],sizes[v])) for v in variants}
+    sqs = {v:np.zeros_like(sums[v]) for v in variants}
+    idmap = {node:i for i,node in enumerate(city.ids)}
+    seen = np.zeros(len(city.ids),dtype=bool)
+    # CSC makes repeated column subsetting cheap; each CSV read only once.
+    Wc = W.tocsc()
+    for chunk in pd.read_csv(path,usecols=['node_id',*expected],dtype={'node_id':str},chunksize=chunk_size):
+        ids = chunk.node_id
+        pos = ids.map(idmap)
+        if ids.isna().any() or ids.duplicated().any() or pos.isna().any():
+            raise ValueError(f'{path}: duplicate/missing/unexpected node ID.')
+        pos=pos.to_numpy(dtype=np.int64)
+        if seen[pos].any(): raise ValueError(f'{path}: repeated node ID across chunks.')
+        seen[pos]=True
+        vals=chunk[expected].to_numpy(dtype=float)
+        if not np.isfinite(vals).all(): raise ValueError(f'{path}: nonfinite embedding.')
+        sub = Wc[:,pos].tocsr()
+        if sub.nnz == 0: continue
+        used = np.asarray(sub.getnnz(axis=0)).ravel()>0
+        vals=vals[used]; sub=sub[:,used]
+        for variant, data in make_variants(vals,cats,points).items():
+            if variant not in sums: continue
+            sums[variant] += sub @ data
+            sqs[variant] += sub @ np.square(data)
+    if not seen.all(): raise ValueError(f'{path}: {int((~seen).sum())} retained node IDs missing.')
+    log(f'Pooled {path} from {int(seen.sum()):,} nodes.')
+    return {v:pools(sums[v],sqs[v]) for v in variants}
+
+
+def pool_city_regions(root, city, regions, config, order, variants, chunk_size):
+    W=members_matrix(regions,len(city.ids))
+    base=pools(W @ city.raw,W @ np.square(city.raw))
+    result={('baseline',BASE,p):value for p,value in base.items()}
+    ps=paths(root,city.key,config)
+    need_files(ps,('feather','feather_new'))
+    for method in METHODS[1:]:
+        result.update({(method,v,p):value for v,d in stream_embeddings(ps[method],city,W,config,order,variants,chunk_size).items() for p,value in d.items()})
+    return result
+
+
+
+def distances(q,c):
+    # Candidate-only fit, independently for each representation and search city.
+    center=c.mean(axis=0); scale=c.std(axis=0,ddof=0)
+    keep=scale>EPS
+    if not keep.any():
+        # Every candidate identical in this representation: all ranks are ties.
+        return np.zeros((len(q),len(c))),0
+    qz=(q[:,keep]-center[keep])/scale[keep]
+    cz=(c[:,keep]-center[keep])/scale[keep]
+    from scipy.spatial.distance import cdist
+    return cdist(qz,cz,metric='euclidean'),int(keep.sum())
+
+
+def rank_indices(d, candidate_ids):
+    chosen=np.arange(len(d))
+    # Deterministic tie break only for presenting the top-k list. Spearman
+    # uses actual tied ranks, and ties at the cutoff are recorded separately.
+    return chosen[np.lexsort((np.asarray(candidate_ids)[chosen],d[chosen]))]
+
+
+def ties_at(d, ordering, k):
+    if len(ordering)<=k: return False
+    return bool(np.isclose(d[ordering[k-1]],d[ordering[k]],rtol=1e-10,atol=1e-12))
+
+
+
+def write_feature_tables(out, regions, features, cats, points, order):
+    ids=[r.id for r in regions]
+    for (m,v,p),data in features.items():
+        names=cats if m=='baseline' else feature_names(cats,points,order,v)
+        if p=='mean_std': names=[f'{stat}__{c}' for stat in ('mean','std') for c in names]
+        folder=out/'features'/m/v; folder.mkdir(parents=True,exist_ok=True)
+        pd.DataFrame(data,index=pd.Index(ids,name='region_id'),columns=names).to_csv(folder/f'{p}.csv')
+
+
+
+def safe_out(root, out, default):
+    out=(root/default if out is None else Path(out).expanduser().resolve())
+    if out.exists() and any(out.iterdir()):
+        raise FileExistsError(f'Output directory is not empty: {out}. Choose a new --output directory to avoid mixing runs.')
+    out.mkdir(parents=True,exist_ok=True)
+    return out
+
+
+def save_json(path, data):
+    path.write_text(json.dumps(data,indent=2,default=str)+'\n',encoding='utf-8')
+
+
+
+def describe_region(city, region):
+    """Only size and raw accessibility metadata needed to interpret Experiment A."""
+    ix = region.nodes
+    center = city.coords[region.center]
+    mean = city.raw[ix].mean(axis=0)
+    region.metrics = {
+        'vertices': len(ix),
+        'city_fraction': len(ix) / len(city.ids),
+        'extent_radius_m': float(np.linalg.norm(city.coords[ix] - center, axis=1).max()),
+        'accessibility_mean_m': float(mean.mean()),
+        **{f'poi_mean__{c}': float(mean[i]) for i, c in enumerate(city.categories)},
+    }
+    return region.metrics
+
+
+def select_queries(city, pool, count):
+    """Nearest distinct sampled regions to percentile targets, ordered by score."""
+    if len(pool) < count:
+        raise ValueError(f'Only {len(pool)} eligible query-pool neighbourhoods for {count} queries.')
+    scores = np.array([city.raw[r.nodes].mean() for r in pool])
+    percentiles = (np.arange(count) + .5) / count * 100
+    targets = np.percentile(scores, percentiles)
+    # Match ordered targets to ordered regions, without choosing one region twice.
+    # Dynamic programming minimises total absolute deviation from percentile targets.
+    order = np.lexsort((np.array([r.id for r in pool]), scores))
+    cost = np.full((count + 1, len(pool) + 1), np.inf)
+    take = np.zeros_like(cost, dtype=bool)
+    cost[0, :] = 0
+    for i in range(1, count + 1):
+        for j in range(1, len(pool) + 1):
+            skip = cost[i, j-1]
+            use = cost[i-1, j-1] + abs(scores[order[j-1]] - targets[i-1])
+            if use < skip:
+                cost[i, j] = use
+                take[i, j] = True
+            else:
+                cost[i, j] = skip
+    selected = []
+    i, j = count, len(pool)
+    while i:
+        if j == 0:
+            raise RuntimeError('Could not select distinct query neighbourhoods.')
+        if take[i, j]:
+            selected.append(pool[order[j-1]])
+            i -= 1
+        j -= 1
+    selected.reverse()
+    for i, r in enumerate(selected):
+        r.role = 'query'
+        r.id = f'{city.key}__query__{city.ids[r.center]}'
+        r.query_label = f'Q{i+1}'
+        r.target_percentile = float(percentiles[i])
+        r.target_score_m = float(targets[i])
+    log('Selected queries: ' + ', '.join(f'{r.query_label}: {city.raw[r.nodes].mean():.1f} m (p{r.target_percentile:g})' for r in selected))
+    return selected, pd.DataFrame({'center_node_id': [city.ids[r.center] for r in pool],
+                                   'accessibility_mean_m': scores,
+                                   'vertices': [len(r.nodes) for r in pool],
+                                   'selected_query': [r.query_label for r in pool]})
+
+
+def do_matching(query, candidates, qf, cf, variants, pool_names, top_k, cats):
+    """Rank all candidates independently per representation and search city."""
+    cid = [r.id for r in candidates]
+    n = len(cid)
+    if n < 2:
+        raise ValueError('Need at least two candidates per search city.')
+    k = min(top_k, n)
+    configs = ([('baseline', BASE, p) for p in pool_names] +
+               [(m, v, p) for m in METHODS[1:] for v in variants for p in pool_names])
+    all_d, dims = {}, {}
+    for key in configs:
+        all_d[key], dims[key] = distances(qf[key], cf[key])
+    rank_rows, match_rows, agreement = [], [], []
+    for qi, q in enumerate(query):
+        for key in configs:
+            method, variant, pool = key
+            d = all_d[key][qi]
+            ordered = rank_indices(d, cid)
+            bd = all_d[('baseline', BASE, pool)][qi]
+            base_order = rank_indices(bd, cid)
+            base_ranks = rankdata(bd, method='average')
+            valid = np.ptp(d) > EPS and np.ptp(bd) > EPS
+            rho = float(spearmanr(d, bd).statistic) if valid else np.nan
+            info = dict(query_id=q.id, query_label=q.query_label, query_city=q.city,
+                        search_city=candidates[0].city, method=method, variant=variant, pooling=pool,
+                        candidate_count=n, feature_dimensions=qf[key].shape[1],
+                        nonconstant_dimensions=dims[key])
+            if method != 'baseline':
+                overlap = len(set(ordered[:k]) & set(base_order[:k]))
+                agreement.append(dict(**info, k=k, top1_agreement=int(ordered[0] == base_order[0]),
+                                      top_k_overlap_count=overlap, top_k_overlap=overlap/k,
+                                      spearman_rho=rho, top_match_baseline_rank=float(base_ranks[ordered[0]]),
+                                      tie_at_top_1=ties_at(d, ordered, 1), baseline_tie_at_top_1=ties_at(bd, base_order, 1),
+                                      tie_at_top_k=ties_at(d, ordered, k), baseline_tie_at_top_k=ties_at(bd, base_order, k),
+                                      constant_representation=dims[key]==0,
+                                      constant_baseline=dims[('baseline',BASE,pool)]==0))
+            for rank, ci in enumerate(ordered, 1):
+                row = dict(**info, rank=rank, candidate_id=cid[ci], distance=float(d[ci]),
+                           matched_pool_baseline_rank=float(base_ranks[ci]))
+                rank_rows.append(row)
+                if rank <= k:
+                    c = candidates[ci]
+                    mean_mae = np.mean([abs(q.metrics[f'poi_mean__{cat}'] - c.metrics[f'poi_mean__{cat}']) for cat in cats])
+                    match_rows.append(dict(**row,
+                                           query_accessibility_m=q.metrics['accessibility_mean_m'],
+                                           match_accessibility_m=c.metrics['accessibility_mean_m'],
+                                           poi_mean_mae_m=float(mean_mae),
+                                           query_vertices=len(q.nodes), match_vertices=len(c.nodes),
+                                           query_extent_radius_m=q.metrics['extent_radius_m'],
+                                           match_extent_radius_m=c.metrics['extent_radius_m']))
+    return rank_rows, match_rows, agreement
+
+
+def plot_matches(out, query, candidates, cities, matches, variant, pooling):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from matplotlib.collections import LineCollection
+    from matplotlib.colors import Normalize
+    lookup = {r.id:r for r in query+candidates}
+    maps = out/'maps'; maps.mkdir()
+    charts = out/'amenity_comparisons'; charts.mkdir()
+    chosen = matches[(matches['rank']==1) & (matches.pooling==pooling) &
+                     ((matches.method=='baseline') | (matches.variant==variant))]
+    labels = ['Query','Baseline','FEATHER','FEATHER_new']
+    for q in query:
+        for search in sorted({r.city for r in candidates}):
+            subset = chosen[(chosen.query_id==q.id) & (chosen.search_city==search)]
+            if len(subset) != 3:
+                raise ValueError(f'Missing top matches for {q.id} in {search}.')
+            selected = [q] + [lookup[subset.loc[subset.method==m,'candidate_id'].iloc[0]] for m in METHODS]
+            fig, axs = plt.subplots(2,2,figsize=(10,9),layout='constrained')
+            half = max(1, max(r.metrics['extent_radius_m'] for r in selected)*1.06)
+            norm = Normalize(0,cities[q.city].clip)
+            for ax,r,title in zip(axs.ravel(), selected, labels):
+                city = cities[r.city]; ix = r.nodes
+                points = city.coords - city.coords[r.center]
+                mask = np.zeros(len(city.ids),bool); mask[ix] = True
+                keep = mask[city.su] & mask[city.sv]
+                lines = np.stack([points[city.su[keep]],points[city.sv[keep]]],axis=1)
+                ax.add_collection(LineCollection(lines,linewidths=.35,colors='0.7',alpha=.8))
+                sc = ax.scatter(points[ix,0],points[ix,1],c=city.raw[ix].mean(axis=1),s=5,
+                                cmap='viridis_r',norm=norm,linewidths=0)
+                ax.scatter([0],[0],marker='*',s=90,facecolors='none',edgecolors='black',linewidths=1.2)
+                ax.set(xlim=(-half,half),ylim=(-half,half),aspect='equal',
+                       title=f'{title}: {city.name}\n{len(ix):,} nodes | extent {r.metrics["extent_radius_m"]:.0f} m',
+                       xlabel='Local east (m)',ylabel='Local north (m)')
+            fig.colorbar(sc,ax=axs.ravel().tolist(),label='Mean clipped POI distance (m)',shrink=.8)
+            fig.suptitle(f'{q.query_label} | {pooling} | {variant}\nGraph adjacency (straight segments)')
+            stem = f'{q.query_label}__{search}'
+            fig.savefig(maps/f'{stem}.png',dpi=180)
+            plt.close(fig)
+            cats = cities[q.city].categories
+            fig,ax = plt.subplots(figsize=(11,6),layout='constrained')
+            x = np.arange(len(cats)); width=.2
+            for i,(r,label) in enumerate(zip(selected,labels)):
+                ax.bar(x+(i-1.5)*width,[r.metrics[f'poi_mean__{c}'] for c in cats],width,label=label)
+            ax.set(xticks=x,xticklabels=[c.replace('_',' ') for c in cats],ylabel='Mean clipped POI distance (m)',
+                   ylim=(0,cities[q.city].clip*1.03),title=f'{q.query_label}: {cities[search].name}\n{variant} | {pooling}')
+            ax.tick_params(axis='x',labelrotation=35)
+            for lab in ax.get_xticklabels(): lab.set_ha('right')
+            ax.legend(ncol=2)
+            fig.savefig(charts/f'{stem}.png',dpi=180)
+            plt.close(fig)
+
+
+def run(args,root,config):
+    known=places(config)
+    query_key=args.query_city; search_keys=args.search_city
+    if query_key in search_keys or len(set(search_keys))!=len(search_keys):
+        raise ValueError('Use distinct query and search cities.')
+    for key in [query_key,*search_keys]:
+        if key not in known: raise ValueError(f'{key}: unknown configured city. Use --list-cities.')
+        need_files(paths(root,key,config),('poi','graph') if args.sample_only else ('poi','graph','feather','feather_new'))
+    if args.order not in config['orders']: raise ValueError(f'Order {args.order} not configured: {config["orders"]}')
+    if min(args.radius,args.queries,args.query_pool,args.candidates,args.min_nodes,args.top_k,args.chunk_size)<1:
+        raise ValueError('Counts and radius must be positive.')
+    if args.query_pool<args.queries or args.candidates<2 or args.max_attempts<0 or args.seed<0:
+        raise ValueError('Need query_pool >= queries, candidates >= 2, and nonnegative attempts and seed.')
+    if not 0<args.max_overlap<=1: raise ValueError('Invalid overlap limit.')
+    variants=VARIANTS if args.variants==['all'] else tuple(args.variants)
+    pool_names=POOLS if args.pooling==['all'] else tuple(args.pooling)
+    if not variants or any(v not in VARIANTS for v in variants) or len(set(variants))!=len(variants): raise ValueError('Use --variants all or unique full variant names.')
+    if not pool_names or any(p not in POOLS for p in pool_names) or len(set(pool_names))!=len(pool_names): raise ValueError('Use --pooling all or unique pooling names.')
+    plot_variant=args.plot_variant or variants[0]
+    plot_pool=args.plot_pooling or ('mean_std' if 'mean_std' in pool_names else pool_names[0])
+    if plot_variant not in variants or plot_pool not in pool_names: raise ValueError('Plot variant/pooling must be in run selections.')
+    out=safe_out(root,args.output,Path('output/subgraph_similarity')/f'experiment_A_h{args.radius}_seed{args.seed}')
+    log(f'Output: {out}')
+    save_json(out/'settings.json',dict(experiment='A',arguments=vars(args),root=str(root),query_city=query_key,search_cities=search_keys,
+                variants=variants,pooling=pool_names,order=args.order,eval_points=config['eval_points'],theta_max=config.get('theta_max'),
+                clip_buffer_m=config['CLIP_BUFFER_M'],categories=list(config['resolved_categories']),
+                extraction='bounded BFS on retained unweighted adjacency',
+                query_selection='distinct sampled regions nearest ordered percentiles of mean clipped POI distance',
+                embeddings='existing full-city embeddings, aggregate at vertex level before pooling',
+                similarity='candidate-only standardisation separately per search city and representation; Euclidean distance; constants removed',
+                plot_variant=plot_variant,plot_pooling=plot_pool,status='started'))
+    (out/'config_snapshot.txt').write_bytes((root/'input/config.txt').read_bytes())
+    cities={}; regions={}; feature_sets={}; sampling=[]
+    for i,key in enumerate([query_key,*search_keys]):
+        city=load_city(root,key,config)
+        rng=np.random.default_rng(np.random.SeedSequence([args.seed,i]))
+        role='query_pool' if i==0 else 'candidate'
+        rs,meta=sample_regions(city,role,args.query_pool if i==0 else args.candidates,args.radius,rng,
+                               args.min_nodes,args.max_overlap,1.0,None,args.max_attempts)
+        sampling.append(meta)
+        if i==0:
+            rs,table=select_queries(city,rs,args.queries)
+            table.to_csv(out/'query_selection.csv',index=False)
+        elif len(rs)<2:
+            raise ValueError(f'{key}: fewer than two distinct candidates.')
+        for r in rs: describe_region(city,r)
+        if not args.sample_only:
+            features=pool_city_regions(root,city,rs,config,args.order,variants,args.chunk_size)
+            feature_sets[key]={k:v for k,v in features.items() if k[2] in pool_names}
+        cities[key]=city; regions[key]=rs
+        log(f'{key}: median extent {np.median([r.metrics["extent_radius_m"] for r in rs]):.0f} m; median vertices {np.median([len(r.nodes) for r in rs]):.0f}; largest city fraction {max(r.metrics["city_fraction"] for r in rs):.1%}')
+        if max(r.metrics['city_fraction'] for r in rs)>.5:
+            log('WARNING: some neighbourhoods include more than 50% of retained city vertices.')
+        gc.collect()
+    all_regions=[r for key in [query_key,*search_keys] for r in regions[key]]
+    pd.DataFrame(sampling).to_csv(out/'sampling.csv',index=False)
+    pd.DataFrame([dict(region_id=r.id,city=r.city,role=r.role,query_label=r.query_label,target_percentile=r.target_percentile,target_score_m=r.target_score_m,
+                       center_node_id=cities[r.city].ids[r.center],center_lon=cities[r.city].lonlat[r.center,0],center_lat=cities[r.city].lonlat[r.center,1],**r.metrics) for r in all_regions]).to_csv(out/'regions.csv',index=False)
+    with (out/'region_memberships.csv').open('w',encoding='utf-8') as f:
+        f.write('region_id,node_id\n')
+        for r in all_regions:
+            f.writelines(f'{r.id},{cities[r.city].ids[i]}\n' for i in r.nodes)
+    if args.sample_only:
+        mark_complete(out,'Sampling completed (no matching requested).'); return
+    if args.save_features:
+        merged={k:np.concatenate([feature_sets[key][k] for key in [query_key,*search_keys]],axis=0) for k in feature_sets[query_key]}
+        write_feature_tables(out,all_regions,merged,list(config['resolved_categories']),config['eval_points'],args.order)
+    rank_rows=[]; match_rows=[]; agrees=[]
+    for key in search_keys:
+        a,b,c=do_matching(regions[query_key],regions[key],feature_sets[query_key],feature_sets[key],variants,pool_names,args.top_k,list(config['resolved_categories']))
+        rank_rows.extend(a); match_rows.extend(b); agrees.extend(c)
+        log(f'Matched query regions against {key}.')
+    ranks=pd.DataFrame(rank_rows); matches=pd.DataFrame(match_rows); agreement=pd.DataFrame(agrees)
+    ranks.to_csv(out/'rankings.csv',index=False)
+    matches.to_csv(out/'top_matches.csv',index=False)
+    agreement.to_csv(out/'rank_agreement.csv',index=False)
+    agreement.groupby(['search_city','method','variant','pooling'],as_index=False).agg(
+        queries=('query_id','size'),top1_agreement_rate=('top1_agreement','mean'),
+        mean_top_k_overlap=('top_k_overlap','mean'),mean_spearman_rho=('spearman_rho','mean'),
+        valid_spearman_queries=('spearman_rho','count'),
+        tied_top1_queries=('tie_at_top_1','sum'),baseline_tied_top1_queries=('baseline_tie_at_top_1','sum'),
+        tied_top_k_queries=('tie_at_top_k','sum'),baseline_tied_top_k_queries=('baseline_tie_at_top_k','sum'),
+        constant_queries=('constant_representation','sum'),constant_baseline_queries=('constant_baseline','sum')).to_csv(out/'agreement_summary.csv',index=False)
+    if not args.no_plots:
+        plot_matches(out,regions[query_key],[r for key in search_keys for r in regions[key]],cities,matches,plot_variant,plot_pool)
+    mark_complete(out,'Experiment A completed.')
+    log(f'DONE: {out}')
+
+
+def mark_complete(out,message):
+    settings=out/'settings.json'
+    data=json.loads(settings.read_text()); data['status']='complete'; save_json(settings,data)
+    (out/'COMPLETE.txt').write_text(message+'\n',encoding='utf-8')
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--root',type=Path,default=ROOT)
+    p.add_argument('--list-cities',action='store_true')
+    p.add_argument('--query-city',default='copenhagen_municipality_denmark')
+    p.add_argument('--search-city',nargs='+',default=['amsterdam_north_holland_netherlands','surprise_arizona_usa'])
+    p.add_argument('--radius',type=int,default=25)
+    p.add_argument('--queries',type=int,default=5)
+    p.add_argument('--query-pool',type=int,default=500)
+    p.add_argument('--candidates',type=int,default=500)
+    p.add_argument('--top-k',type=int,default=5)
+    p.add_argument('--order',type=int,default=7)
+    p.add_argument('--variants',nargs='+',default=['all'])
+    p.add_argument('--pooling',nargs='+',default=['all'])
+    p.add_argument('--seed',type=int,default=42)
+    p.add_argument('--min-nodes',type=int,default=30)
+    p.add_argument('--max-overlap',type=float,default=.85)
+    p.add_argument('--max-attempts',type=int,default=5000,help='Maximum attempted centres per city; 0 means all vertices.')
+    p.add_argument('--chunk-size',type=int,default=1000)
+    p.add_argument('--output',type=Path)
+    p.add_argument('--sample-only',action='store_true',help='Optional radius check without reading embeddings.')
+    p.add_argument('--no-plots',action='store_true')
+    p.add_argument('--save-features',action='store_true',help='Optionally export pooled feature vectors.')
+    p.add_argument('--plot-variant',choices=VARIANTS)
+    p.add_argument('--plot-pooling',choices=POOLS)
+    args=p.parse_args(); root=args.root.expanduser().resolve(); config=config_load(root)
+    if args.list_cities:
+        for key in sorted(places(config)):
+            ps=paths(root,key,config); missing=[k for k,p in ps.items() if not p.is_file()]
+            print(f'{"READY" if not missing else "MISSING " + ",".join(missing):30s} {key}')
+    else: run(args,root,config)
+
+
+if __name__=='__main__':
+    main()
