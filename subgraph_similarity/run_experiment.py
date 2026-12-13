@@ -2,6 +2,7 @@
 """Experiment A: contextual urban-neighbourhood matching using saved FEATHER data.
 
 Read-only with respect to the existing pipeline. Python 3.10+; run via pixi.
+Ranks candidates using unstandardised mean absolute difference (MAE) only.
 Generates tight neighbourhood maps and whole-municipality context maps.
 Use --replot-results to regenerate maps from an existing completed run.
 """
@@ -303,17 +304,25 @@ def pool_city_regions(root, city, regions, config, order, variants, chunk_size):
 
 
 
-def distances(q,c):
-    # Candidate-only fit, independently for each representation and search city.
-    center=c.mean(axis=0); scale=c.std(axis=0,ddof=0)
-    keep=scale>EPS
-    if not keep.any():
-        # Every candidate identical in this representation: all ranks are ties.
-        return np.zeros((len(q),len(c))),0
-    qz=(q[:,keep]-center[keep])/scale[keep]
-    cz=(c[:,keep]-center[keep])/scale[keep]
+def distances(q, c):
+    """Mean absolute difference between each pair of pooled feature vectors.
+
+    Use the original pooled values, without standardisation or feature removal.
+    The baseline is measured in metres; embedding distances are dimensionless.
+    The second return value describes candidate variation for diagnostics only.
+    """
+    q = np.asarray(q, dtype=float)
+    c = np.asarray(c, dtype=float)
+    if q.ndim != 2 or c.ndim != 2 or q.shape[1] != c.shape[1] or q.shape[1] == 0:
+        raise ValueError('Query and candidate vectors must have matching, nonempty feature dimensions.')
+    if not len(q) or not len(c) or not np.isfinite(q).all() or not np.isfinite(c).all():
+        raise ValueError('Query and candidate feature matrices must be nonempty and finite.')
     from scipy.spatial.distance import cdist
-    return cdist(qz,cz,metric='euclidean'),int(keep.sum())
+    # Manhattan distance divided by the full vector dimension is the MAE.
+    # Constant candidate dimensions are included, even if all candidates tie.
+    d = cdist(q, c, metric='cityblock') / q.shape[1]
+    nonconstant = int(np.count_nonzero(c.std(axis=0, ddof=0) > EPS))
+    return d, nonconstant
 
 
 def rank_indices(d, candidate_ids):
@@ -727,13 +736,16 @@ def run(args,root,config):
     if plot_variant not in variants or plot_pool not in pool_names: raise ValueError('Plot variant/pooling must be in run selections.')
     out=safe_out(root,args.output,Path('output/subgraph_similarity')/f'experiment_A_h{args.radius}_seed{args.seed}')
     log(f'Output: {out}')
+    log('Similarity: mean absolute difference (MAE), without standardisation.')
     save_json(out/'settings.json',dict(experiment='A',arguments=vars(args),root=str(root),query_city=query_key,search_cities=search_keys,
                 variants=variants,pooling=pool_names,order=args.order,eval_points=config['eval_points'],theta_max=config.get('theta_max'),
                 clip_buffer_m=config['CLIP_BUFFER_M'],categories=list(config['resolved_categories']),
                 extraction='bounded BFS on retained unweighted adjacency',
                 query_selection='distinct sampled regions nearest ordered percentiles of mean clipped POI distance',
                 embeddings='existing full-city embeddings, aggregate at vertex level before pooling',
-                similarity='candidate-only standardisation separately per search city and representation; Euclidean distance; constants removed',
+                similarity='mean absolute difference (MAE) on original pooled feature vectors; no standardisation or feature removal',
+                distance_units={'baseline':'metres','feather':'dimensionless','feather_new':'dimensionless'},
+                nonconstant_dimensions_note='candidate variation diagnostic only; all feature dimensions included in MAE',
                 plot_variant=plot_variant,plot_pooling=plot_pool,zoom_scale=args.zoom_scale,status='started'))
     (out/'config_snapshot.txt').write_bytes((root/'input/config.txt').read_bytes())
     cities={}; regions={}; feature_sets={}; sampling=[]
