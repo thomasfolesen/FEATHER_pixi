@@ -2,6 +2,8 @@
 """Experiment A: contextual urban-neighbourhood matching using saved FEATHER data.
 
 Read-only with respect to the existing pipeline. Python 3.10+; run via pixi.
+Generates tight neighbourhood maps and whole-municipality context maps.
+Use --replot-results to regenerate maps from an existing completed run.
 """
 from __future__ import annotations
 
@@ -463,57 +465,243 @@ def do_matching(query, candidates, qf, cf, variants, pool_names, top_k, cats):
     return rank_rows, match_rows, agreement
 
 
-def plot_matches(out, query, candidates, cities, matches, variant, pooling):
+SHORT = {'copenhagen_municipality_denmark': 'Copenhagen',
+         'amsterdam_north_holland_netherlands': 'Amsterdam',
+         'surprise_arizona_usa': 'Surprise, AZ'}
+LABELS = ['Query', 'Baseline', 'FEATHER', 'FEATHER_new']
+ACCENT = '#1768ac'
+
+
+def short_city_name(city, config):
+    return SHORT.get(city, places(config)[city].split(',')[0])
+
+
+def load_map_city(root, key, config):
+    ps = paths(root, key, config)
+    cats = list(config['resolved_categories'])
+    cols = [f'{c}_mean_distance_m' for c in cats]
+    clip = config['CLIP_BUFFER_M']
+    table = pd.read_csv(ps['poi'], usecols=['node_id','feather_exclusion','average_distance_m',*cols],
+                        dtype={'node_id': str})
+    if table.node_id.isna().any() or table.node_id.duplicated().any():
+        raise ValueError(f'{key}: missing/duplicate POI IDs')
+    table = table.set_index('node_id').sort_index()
+    excl = table.feather_exclusion.fillna('')
+    if not excl.isin(['','bottom_outlier','top_outlier','no_neighbours']).all():
+        raise ValueError(f'{key}: unexpected exclusion values')
+    retained = excl.eq('').to_numpy()
+    values = table[cols].apply(pd.to_numeric, errors='raise').to_numpy(float)
+    if np.isinf(values).any() or (values < 0).any():
+        raise ValueError(f'{key}: negative/infinite POI distances')
+    score = np.where(np.isnan(values), clip, np.minimum(values, clip)).mean(axis=1)
+    if not np.allclose(score, table.average_distance_m.to_numpy(float), rtol=1e-7, atol=1e-6):
+        raise ValueError(f'{key}: distance scores do not match the saved config')
+    # Only use trusted graph pickles created by the thesis pipeline.
+    with ps['graph'].open('rb') as f:
+        graph = pickle.load(f)
+    if not isinstance(graph, nx.Graph) or graph.is_directed():
+        raise ValueError(f'{key}: expected undirected graph')
+    lookup = {str(n): n for n in graph.nodes}
+    if len(lookup) != len(graph) or not set(table.index).issubset(lookup):
+        raise ValueError(f'{key}: saved POI IDs do not agree with the cached graph')
+    native = [lookup[i] for i in table.index]
+    coords, _ = local_coords(graph, native)
+    index = {n: i for i, n in enumerate(native)}
+    # All municipal vertices, including FEATHER exclusions; omit the download buffer.
+    # Draw unique straight adjacency segments as in the original figures.
+    edges = np.array([(index[u], index[v]) for u,v in nx.Graph(graph.subgraph(native)).edges()
+                      if u != v], dtype=np.int64).reshape(-1,2)
+    print(f'{key}: {len(table):,} municipality nodes; {retained.sum():,} retained', flush=True)
+    return dict(coords=coords, ids={n:i for i,n in enumerate(table.index)}, retained=retained,
+                score=score, edges=edges)
+
+
+def bounds(points):
+    return points.min(axis=0), points.max(axis=0)
+
+
+def dimensions(points, pad=.06):
+    lo, hi = bounds(points)
+    return np.maximum(hi-lo, 1.) * (1+2*pad)
+
+
+def frame(ax, points, size=None):
+    lo, hi = bounds(points)
+    mid = (lo+hi)/2
+    span = dimensions(points) if size is None else np.asarray(size)
+    ax.set(xlim=(mid[0]-span[0]/2,mid[0]+span[0]/2),
+           ylim=(mid[1]-span[1]/2,mid[1]+span[1]/2), aspect='equal')
+    ax.set_xticks([]); ax.set_yticks([])
+    for spine in ax.spines.values(): spine.set_visible(False)
+
+
+def scalebar(ax):
+    # A nice round metre scale, positioned in axes' bottom-left corner in data coordinates.
+    x0,x1=ax.get_xlim(); y0,y1=ax.get_ylim()
+    width=x1-x0; height=y1-y0
+    target=width*.19
+    decade=10.**np.floor(np.log10(target))
+    length=max(v*decade for v in (.1,.2,.5,1,2,5,10) if v*decade<=target)
+    x=x0+.04*width; y=y0+.045*height
+    ax.plot([x,x+length],[y,y],color='#222222',lw=2,zorder=8,solid_capstyle='butt')
+    label=f'{length/1000:g} km' if length>=1000 else f'{length:g} m'
+    ax.text(x+length/2,y+.015*height,label,ha='center',va='bottom',fontsize=8,zorder=9,
+            bbox=dict(facecolor='white',edgecolor='none',alpha=.85,pad=1))
+
+
+def selection(row, member_ids, city):
+    try:
+        idx=np.array([city['ids'][n] for n in member_ids],dtype=int)
+        center=city['ids'][row.center_node_id]
+    except KeyError as e:
+        raise ValueError(f'{row.name}: node missing from saved municipality graph: {e}') from e
+    if len(idx)!=int(row.vertices) or len(np.unique(idx))!=len(idx) or center not in idx:
+        raise ValueError(f'{row.name}: membership count/centre mismatch')
+    if not city['retained'][idx].all():
+        raise ValueError(f'{row.name}: saved selected nodes are no longer retained')
+    if not np.isclose(city['score'][idx].mean(),float(row.accessibility_mean_m),rtol=1e-7,atol=1e-6):
+        raise ValueError(f'{row.name}: accessibility score differs from saved result')
+    mask=np.zeros(len(city['coords']),bool); mask[idx]=True
+    edges=city['edges']; selected_edges=edges[mask[edges].all(axis=1)]
+    return dict(row=row, city=city, idx=idx, center=center,
+                points=city['coords'][idx], lines=city['coords'][selected_edges])
+
+
+def draw_zoom(selected, config, title, path, mode):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     from matplotlib.collections import LineCollection
     from matplotlib.colors import Normalize
-    lookup = {r.id:r for r in query+candidates}
-    maps = out/'maps'; maps.mkdir()
-    charts = out/'amenity_comparisons'; charts.mkdir()
-    chosen = matches[(matches['rank']==1) & (matches.pooling==pooling) &
-                     ((matches.method=='baseline') | (matches.variant==variant))]
-    labels = ['Query','Baseline','FEATHER','FEATHER_new']
-    for q in query:
-        for search in sorted({r.city for r in candidates}):
-            subset = chosen[(chosen.query_id==q.id) & (chosen.search_city==search)]
-            if len(subset) != 3:
-                raise ValueError(f'Missing top matches for {q.id} in {search}.')
-            selected = [q] + [lookup[subset.loc[subset.method==m,'candidate_id'].iloc[0]] for m in METHODS]
-            fig, axs = plt.subplots(2,2,figsize=(10,9),layout='constrained')
-            half = max(1, max(r.metrics['extent_radius_m'] for r in selected)*1.06)
-            norm = Normalize(0,cities[q.city].clip)
-            for ax,r,title in zip(axs.ravel(), selected, labels):
-                city = cities[r.city]; ix = r.nodes
-                points = city.coords - city.coords[r.center]
-                mask = np.zeros(len(city.ids),bool); mask[ix] = True
-                keep = mask[city.su] & mask[city.sv]
-                lines = np.stack([points[city.su[keep]],points[city.sv[keep]]],axis=1)
-                ax.add_collection(LineCollection(lines,linewidths=.35,colors='0.7',alpha=.8))
-                sc = ax.scatter(points[ix,0],points[ix,1],c=city.raw[ix].mean(axis=1),s=5,
-                                cmap='viridis_r',norm=norm,linewidths=0)
-                ax.scatter([0],[0],marker='*',s=90,facecolors='none',edgecolors='black',linewidths=1.2)
-                ax.set(xlim=(-half,half),ylim=(-half,half),aspect='equal',
-                       title=f'{title}: {city.name}\n{len(ix):,} nodes | extent {r.metrics["extent_radius_m"]:.0f} m',
-                       xlabel='Local east (m)',ylabel='Local north (m)')
-            fig.colorbar(sc,ax=axs.ravel().tolist(),label='Mean clipped POI distance (m)',shrink=.8)
-            fig.suptitle(f'{q.query_label} | {pooling} | {variant}\nGraph adjacency (straight segments)')
-            stem = f'{q.query_label}__{search}'
-            fig.savefig(maps/f'{stem}.png',dpi=180)
-            plt.close(fig)
-            cats = cities[q.city].categories
-            fig,ax = plt.subplots(figsize=(11,6),layout='constrained')
-            x = np.arange(len(cats)); width=.2
-            for i,(r,label) in enumerate(zip(selected,labels)):
-                ax.bar(x+(i-1.5)*width,[r.metrics[f'poi_mean__{c}'] for c in cats],width,label=label)
-            ax.set(xticks=x,xticklabels=[c.replace('_',' ') for c in cats],ylabel='Mean clipped POI distance (m)',
-                   ylim=(0,cities[q.city].clip*1.03),title=f'{q.query_label}: {cities[search].name}\n{variant} | {pooling}')
-            ax.tick_params(axis='x',labelrotation=35)
-            for lab in ax.get_xticklabels(): lab.set_ha('right')
-            ax.legend(ncol=2)
-            fig.savefig(charts/f'{stem}.png',dpi=180)
-            plt.close(fig)
+    common=np.max([dimensions(s['points']) for s in selected],axis=0)
+    aspect=common[0]/common[1]
+    fig=plt.figure(figsize=(np.clip(7.4*aspect+1.3,7.5,12),8.5),layout='constrained')
+    gs=fig.add_gridspec(2,3,width_ratios=[1,1,.045])
+    axes=[fig.add_subplot(gs[i,j]) for i in range(2) for j in range(2)]
+    cax=fig.add_subplot(gs[:,2])
+    norm=Normalize(0,config['CLIP_BUFFER_M'])
+    for ax,s,label in zip(axes,selected,LABELS):
+        city=s['city']; row=s['row']; points=s['points']
+        ax.add_collection(LineCollection(s['lines'],colors='#8c969d',linewidths=.55,alpha=.75,zorder=1))
+        sc=ax.scatter(points[:,0],points[:,1],c=city['score'][s['idx']],s=6,
+                      cmap='viridis_r',norm=norm,linewidths=0,zorder=2,rasterized=True)
+        ax.scatter(*city['coords'][s['center']],marker='*',s=82,facecolors='white',
+                   edgecolors='#222222',linewidths=1,zorder=5)
+        frame(ax,points,common if mode=='shared' else None); scalebar(ax)
+        ax.set_title(f'{label} - {short_city_name(row.city,config)}\n{int(row.vertices):,} nodes | mean {row.accessibility_mean_m:.0f} m',fontsize=10)
+    fig.colorbar(sc,cax=cax,label='Mean clipped POI distance (m)')
+    fig.suptitle(title+'\n'+('Shared physical scale; bounding-box centred' if mode=='shared' else 'Individual zoom; compare using scale bars'),fontsize=12)
+    fig.savefig(path,dpi=240,bbox_inches='tight',pad_inches=.08)
+    plt.close(fig)
+
+
+def draw_context(selected,config,title,path):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from matplotlib.collections import LineCollection
+    fig,axes=plt.subplots(2,2,figsize=(10,8.5),layout='constrained')
+    for ax,s,label in zip(axes.flat,selected,LABELS):
+        city=s['city']; row=s['row']; points=city['coords']
+        ax.add_collection(LineCollection(points[city['edges']],colors='#bfc3c7',linewidths=.23,alpha=.8,zorder=1))
+        ax.add_collection(LineCollection(s['lines'],colors=ACCENT,linewidths=.85,alpha=.9,zorder=3))
+        ax.scatter(s['points'][:,0],s['points'][:,1],s=2,c=ACCENT,linewidths=0,zorder=4,rasterized=True)
+        ax.scatter(*points[s['center']],marker='*',s=72,facecolors='white',edgecolors='#222222',linewidths=1,zorder=5)
+        frame(ax,points); scalebar(ax)
+        ax.set_title(f'{label} - {short_city_name(row.city,config)}\n{int(row.vertices):,} selected nodes',fontsize=10)
+    # Figure-level title describes the legend; keep axes uncluttered.
+    fig.suptitle(title+'\nGrey: city graph | Blue: selected subgraph | Star: centre vertex',fontsize=11)
+    fig.savefig(path,dpi=240,bbox_inches='tight',pad_inches=.08)
+    plt.close(fig)
+
+
+
+def draw_amenities(selected,config,title,path):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    cats=list(config['resolved_categories'])
+    fig,ax=plt.subplots(figsize=(11,6),layout='constrained')
+    x=np.arange(len(cats)); width=.2
+    for i,(s,label) in enumerate(zip(selected,LABELS)):
+        row=s['row']
+        ax.bar(x+(i-1.5)*width,[row[f'poi_mean__{c}'] for c in cats],width,label=label)
+    ax.set(xticks=x,xticklabels=[c.replace('_',' ') for c in cats],
+           ylabel='Mean clipped POI distance (m)',
+           ylim=(0,config['CLIP_BUFFER_M']*1.03),
+           title=f"{title} | {short_city_name(selected[1]['row'].city,config)}")
+    ax.tick_params(axis='x',labelrotation=35)
+    for lab in ax.get_xticklabels(): lab.set_ha('right')
+    ax.legend(ncol=2)
+    fig.savefig(path,dpi=180)
+    plt.close(fig)
+
+
+def plot_saved_matches(root,result,config,settings,out,variant,pooling,zoom_scale,
+                       include_amenities=True):
+    """Plot exact saved top matches, without reading any embedding CSVs."""
+    region=pd.read_csv(result/'regions.csv',dtype={'region_id':str,'center_node_id':str}).set_index('region_id',verify_integrity=True)
+    matches=pd.read_csv(result/'top_matches.csv',dtype={'query_id':str,'candidate_id':str})
+    matches=matches[(matches['rank']==1)&(matches.pooling==pooling)&
+                    (((matches.method=='baseline')&(matches.variant=='raw_distances'))|
+                     ((matches.method.isin(METHODS[1:]))&(matches.variant==variant)))]
+    groups=[]
+    for q in region[region.role=='query'].sort_values('query_label').itertuples():
+        for search in settings['search_cities']:
+            sub=matches[(matches.query_id==q.Index)&(matches.search_city==search)]
+            if len(sub)!=3 or set(sub.method)!=set(METHODS):
+                raise ValueError(f'Missing/duplicate rank-one matches: {q.Index}, {search}')
+            ids=[q.Index]+[sub.loc[sub.method==m,'candidate_id'].iloc[0] for m in METHODS]
+            if any(region.loc[i,'city']!=search or region.loc[i,'role']!='candidate' for i in ids[1:]):
+                raise ValueError('Candidate city/role mismatch')
+            groups.append((q.query_label,search,ids))
+    if not groups: raise ValueError('No saved query/match groups')
+    required={i for _,_,ids in groups for i in ids}
+    memberships={i:[] for i in required}
+    for chunk in pd.read_csv(result/'region_memberships.csv',dtype={'region_id':str,'node_id':str},chunksize=250000):
+        for rid,g in chunk[chunk.region_id.isin(required)].groupby('region_id',sort=False):
+            memberships[rid].extend(g.node_id.tolist())
+    cities={k:load_map_city(root,k,config) for k in sorted(set(region.loc[list(required),'city']))}
+    selections={i:selection(region.loc[i],memberships[i],cities[region.loc[i,'city']]) for i in required}
+    (out/'maps').mkdir(parents=True,exist_ok=True); (out/'context_maps').mkdir()
+    if include_amenities:
+        (out/'amenity_comparisons').mkdir()
+    for label,search,ids in groups:
+        chosen=[selections[i] for i in ids]; stem=f'{label}__{search}'
+        title=f'{label} | {pooling} | {variant}'
+        draw_zoom(chosen,config,title,out/'maps'/f'{stem}.png',zoom_scale)
+        draw_context(chosen,config,title,out/'context_maps'/f'{stem}.png')
+        if include_amenities:
+            draw_amenities(chosen,config,title,out/'amenity_comparisons'/f'{stem}.png')
+        log(f'Plotted {stem}')
+    return len(groups)
+
+
+
+def replot_results(args,root):
+    """Regenerate only maps using a completed Experiment A directory."""
+    result=args.replot_results.expanduser().resolve()
+    if not (result/'COMPLETE.txt').is_file():
+        raise ValueError('Expected a completed Experiment A result directory.')
+    settings=json.loads((result/'settings.json').read_text())
+    if settings.get('experiment')!='A' or settings.get('status')!='complete':
+        raise ValueError('Expected completed Experiment A settings.')
+    if not (result/'top_matches.csv').is_file():
+        raise ValueError('No saved matches. This may be a sampling-only run.')
+    sys.path.insert(0,str(root))
+    from pipeline.pipeline_common import load_config
+    config=load_config(result/'config_snapshot.txt')
+    variant=args.plot_variant or settings['plot_variant']
+    pooling=args.plot_pooling or settings['plot_pooling']
+    if variant not in settings['variants'] or pooling not in settings['pooling']:
+        raise ValueError('Requested variant/pooling was not part of this run.')
+    out=safe_out(root,args.output,result/'revised_maps')
+    count=plot_saved_matches(root,result,config,settings,out,variant,pooling,
+                             args.zoom_scale,include_amenities=False)
+    save_json(out/'settings.json',dict(source=str(result),variant=variant,pooling=pooling,
+              zoom_scale=args.zoom_scale,context='full municipality graph including excluded nodes, excluding download buffer; straight adjacency segments'))
+    (out/'COMPLETE.txt').write_text(f'Generated {count} zoomed and {count} context maps.\n')
+    log(f'DONE: {out}')
 
 
 def run(args,root,config):
@@ -546,7 +734,7 @@ def run(args,root,config):
                 query_selection='distinct sampled regions nearest ordered percentiles of mean clipped POI distance',
                 embeddings='existing full-city embeddings, aggregate at vertex level before pooling',
                 similarity='candidate-only standardisation separately per search city and representation; Euclidean distance; constants removed',
-                plot_variant=plot_variant,plot_pooling=plot_pool,status='started'))
+                plot_variant=plot_variant,plot_pooling=plot_pool,zoom_scale=args.zoom_scale,status='started'))
     (out/'config_snapshot.txt').write_bytes((root/'input/config.txt').read_bytes())
     cities={}; regions={}; feature_sets={}; sampling=[]
     for i,key in enumerate([query_key,*search_keys]):
@@ -600,7 +788,11 @@ def run(args,root,config):
         tied_top_k_queries=('tie_at_top_k','sum'),baseline_tied_top_k_queries=('baseline_tie_at_top_k','sum'),
         constant_queries=('constant_representation','sum'),constant_baseline_queries=('constant_baseline','sum')).to_csv(out/'agreement_summary.csv',index=False)
     if not args.no_plots:
-        plot_matches(out,regions[query_key],[r for key in search_keys for r in regions[key]],cities,matches,plot_variant,plot_pool)
+        settings=json.loads((out/'settings.json').read_text())
+        # Release matching-only objects before loading the whole municipality maps.
+        del cities, regions, feature_sets, all_regions, rank_rows, match_rows, agrees, ranks, matches, agreement
+        gc.collect()
+        plot_saved_matches(root,out,config,settings,out,plot_variant,plot_pool,args.zoom_scale)
     mark_complete(out,'Experiment A completed.')
     log(f'DONE: {out}')
 
@@ -614,6 +806,8 @@ def mark_complete(out,message):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--root',type=Path,default=ROOT)
+    p.add_argument('--replot-results',type=Path,help='Only regenerate maps for an existing completed Experiment A directory.')
+    p.add_argument('--zoom-scale',choices=['shared','individual'],default='shared',help='Use a common physical scale or zoom independently for each neighbourhood.')
     p.add_argument('--list-cities',action='store_true')
     p.add_argument('--query-city',default='copenhagen_municipality_denmark')
     p.add_argument('--search-city',nargs='+',default=['amsterdam_north_holland_netherlands','surprise_arizona_usa'])
@@ -636,7 +830,13 @@ def main():
     p.add_argument('--save-features',action='store_true',help='Optionally export pooled feature vectors.')
     p.add_argument('--plot-variant',choices=VARIANTS)
     p.add_argument('--plot-pooling',choices=POOLS)
-    args=p.parse_args(); root=args.root.expanduser().resolve(); config=config_load(root)
+    args=p.parse_args(); root=args.root.expanduser().resolve()
+    if args.replot_results is not None:
+        if args.no_plots or args.sample_only or args.list_cities:
+            p.error('--replot-results cannot be combined with --no-plots, --sample-only or --list-cities')
+        replot_results(args,root)
+        return
+    config=config_load(root)
     if args.list_cities:
         for key in sorted(places(config)):
             ps=paths(root,key,config); missing=[k for k,p in ps.items() if not p.is_file()]
