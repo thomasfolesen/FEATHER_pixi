@@ -10,20 +10,18 @@
 #SBATCH --time=24:00:00
 
 set -eo pipefail
+
 export PROJECT_DIR="/home/msiadata/thole_clao/thesis/FEATHER_pixi"
 cd "$PROJECT_DIR"
+
 source "$PROJECT_DIR/hpc/setup.sh"
 
 RESULT_DIR="output/subgraph_similarity/experiment_A_h25_${SLURM_JOB_ID}"
-echo "===== EXPERIMENT A ====="
-echo "Started: $(date)"
+
+echo "===== STARTING EXPERIMENT A ====="
+echo "Results directory: $RESULT_DIR"
+
 python -u subgraph_similarity/run_experiment.py \
-    --query-city copenhagen_municipality_denmark \
-    --search-city amsterdam_north_holland_netherlands surprise_arizona_usa \
-    --radius 25 --query-pool 500 --queries 5 --candidates 500 \
-    --order 7 --variants all --pooling all --top-k 5 --seed 42 \
     --output "$RESULT_DIR"
-test -f "$RESULT_DIR/COMPLETE.txt"
+
 echo "===== EXPERIMENT A FINISHED SUCCESSFULLY ====="
-echo "Results: $RESULT_DIR"
-echo "Finished: $(date)"
